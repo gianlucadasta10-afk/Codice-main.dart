@@ -298,29 +298,19 @@ class _SchermataPrincipaleState extends State<SchermataPrincipale> {
     return '';
   }
 
-  // --- SALVATAGGIO DA RICERCA OFF ---
+  // --- SALVATAGGIO DA RICERCA OFF (CON AGGIORNAMENTO GLOBALE PRODOTTO/FOTO) ---
   Future<void> _salvaPrezzoSuSupabase(Map<String, dynamic> datiProdotto) async {
     final barcodeDaControllare = datiProdotto['barcode'].toString().trim();
 
     try {
-      final esistente = await Supabase.instance.client
-          .from('prezzi')
-          .select('id, ean_prodotto')
-          .eq('ean_prodotto', barcodeDaControllare)
-          .maybeSingle();
+      // 1. Inserisce o aggiorna il prodotto nella tabella centrale 'prodotti' con foto globale
+      await Supabase.instance.client.from('prodotti').upsert({
+        'ean': barcodeDaControllare,
+        'nome': datiProdotto['nome'] ?? 'Prodotto Sconosciuto',
+        'image_url': datiProdotto['foto'] ?? '',
+      });
 
-      if (esistente != null) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('⚠️ Codice a barre già registrato!'),
-              backgroundColor: Colors.orange,
-            ),
-          );
-        }
-        return;
-      }
-
+      // 2. Inserisce sempre il prezzo nella tabella 'prezzi' per la classifica
       await Supabase.instance.client.from('prezzi').insert({
         'ean_prodotto': barcodeDaControllare,
         'prezzo_totale': datiProdotto['prezzoSingolo'],
@@ -329,7 +319,7 @@ class _SchermataPrincipaleState extends State<SchermataPrincipale> {
 
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Prezzo salvato con successo nel database! 🏆')),
+          const SnackBar(content: Text('Prezzo salvato con successo nel database globale! 🏆')),
         );
       }
     } catch (e) {
@@ -824,7 +814,7 @@ class _DialogoConfermaInserimentoPrezzoState extends State<DialogoConfermaInseri
               const SizedBox(height: 8),
               TextField(
                 controller: _fotoController,
-                decoration: const InputDecoration(labelText: 'URL Foto Prodotto', border: OutlineInputBorder(), isDense: true),
+                decoration: const InputDecoration(labelText: 'URL Foto Prodotto (Globale)', border: OutlineInputBorder(), isDense: true),
               ),
               const SizedBox(height: 8),
             ],
@@ -880,6 +870,8 @@ class _DialogoConfermaInserimentoPrezzoState extends State<DialogoConfermaInseri
 
             widget.onSalva({
               'barcode': _barcodeController.text.trim(),
+              'nome': _nomeController.text.trim(),
+              'foto': _fotoController.text.trim(),
               'supermercato': _supermercatoSelezionato,
               'prezzoSingolo': prezzoNum,
             });
@@ -893,7 +885,7 @@ class _DialogoConfermaInserimentoPrezzoState extends State<DialogoConfermaInseri
   }
 }
 
-// --- STEP 1: INSERIMENTO MANUALE - INSERIMENTO CODICE A BARRE CON CONTROLLO ---
+// --- STEP 1: INSERIMENTO MANUALE - INSERIMENTO CODICE A BARRE CON CONTROLLO OPEN FOOD FACTS ---
 class DialogoInserimentoManualeStep1 extends StatefulWidget {
   final List<String> supermercatiDisponibili;
 
@@ -921,53 +913,32 @@ class _DialogoInserimentoManualeStep1State extends State<DialogoInserimentoManua
     });
 
     try {
-      // 1. PRIMO CONTROLLO: Il prodotto è già nel TUO database Supabase?
-      final rispostaSupabase = await Supabase.instance.client
-          .from('prezzi')
-          .select('id, ean_prodotto')
-          .eq('ean_prodotto', barcode)
-          .limit(1);
-
-      if (rispostaSupabase.isNotEmpty) {
-        // Se esiste su Supabase, blocca e avvisa l'utente
-        if (mounted) {
-          Navigator.pop(context); // Chiude il dialogo del barcode
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('⚠️ Questo prodotto è già presente nel database dei prezzi!'),
-              backgroundColor: Colors.orange,
-              duration: Duration(seconds: 4),
-            ),
-          );
-        }
-        return; // Interrompe qui, bloccando l'inserimento
-      }
-
-      // 2. SECONDO CONTROLLO: Se non è su Supabase, verifichiamo su Open Food Facts (Italia e Mondo)
+      // CONTROLLO SU OPEN FOOD FACTS (Italia e Mondo)
+      bool trovatoOnline = false;
       String? nomeTrovatoOnline;
 
       try {
-        // Tentativo su Open Food Facts Italia
         final urlIt = Uri.parse('https://it.openfoodfacts.org/api/v0/product/$barcode.json');
         final responseIt = await http.get(urlIt).timeout(const Duration(seconds: 5));
 
         if (responseIt.statusCode == 200) {
           final dataIt = jsonDecode(responseIt.body);
           if (dataIt['status'] == 1 && dataIt['product'] != null) {
+            trovatoOnline = true;
             nomeTrovatoOnline = dataIt['product']['product_name_it'] ?? 
                                 dataIt['product']['product_name'] ?? 
                                 dataIt['product']['generic_name'];
           }
         }
 
-        // Se non trovato in Italia, proviamo sul database Mondiale
-        if (nomeTrovatoOnline == null || nomeTrovatoOnline.isEmpty) {
+        if (!trovatoOnline) {
           final urlWorld = Uri.parse('https://world.openfoodfacts.org/api/v0/product/$barcode.json');
           final responseWorld = await http.get(urlWorld).timeout(const Duration(seconds: 5));
 
           if (responseWorld.statusCode == 200) {
             final dataWorld = jsonDecode(responseWorld.body);
             if (dataWorld['status'] == 1 && dataWorld['product'] != null) {
+              trovatoOnline = true;
               nomeTrovatoOnline = dataWorld['product']['product_name_it'] ?? 
                                     dataWorld['product']['product_name'] ?? 
                                     dataWorld['product']['generic_name'];
@@ -978,27 +949,27 @@ class _DialogoInserimentoManualeStep1State extends State<DialogoInserimentoManua
         debugPrint('Errore di rete durante la chiamata a Open Food Facts: $e');
       }
 
-      // 3. GESTIONE DEL RISULTATO ONLINE
       if (mounted) {
         Navigator.pop(context); // Chiude il dialogo del barcode
 
-        if (nomeTrovatoOnline != null && nomeTrovatoOnline.isNotEmpty) {
-          // BLOCCO: Se il prodotto esiste su Open Food Facts, avvisiamo che è già registrato e NON lo facciamo inserire
+        if (trovatoOnline) {
+          // SE ESISTE SU OPEN FOOD FACTS: BLOCCA L'INSERIMENTO MANUALE
           ScaffoldMessenger.of(context).showSnackBar(
             SnackBar(
-              content: Text('⚠️ Prodotto già esistente online ("$nomeTrovatoOnline"). Impossibile inserirlo come nuovo.'),
+              content: Text('⚠️ Questo prodotto esiste già su Open Food Facts ("${nomeTrovatoOnline ?? 'Prodotto'}"). Cercalo tramite la ricerca normale per aggiungerlo!'),
               backgroundColor: Colors.orange,
               duration: const Duration(seconds: 5),
             ),
           );
         } else {
-          // VIA LIBERA: Se NON esiste né su Supabase né su Open Food Facts, allora apre il modulo per inserirlo manualmente
+          // SE NON ESISTE: VIA LIBERA ALL'INSERIMENTO MANUALE DA ZERO
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
-              content: Text('Prodotto non trovato. Puoi procedere all\'inserimento manuale.'),
+              content: Text('Prodotto non trovato online. Procedi con l\'inserimento manuale.'),
               backgroundColor: Colors.blueGrey,
             ),
           );
+
           showDialog(
             context: context,
             builder: (context) {
@@ -1037,7 +1008,7 @@ class _DialogoInserimentoManualeStep1State extends State<DialogoInserimentoManua
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text(
-            'Inserisci prima il codice a barre del prodotto per verificare che non sia già presente nel database:',
+            'Inserisci il codice a barre per verificare che non sia già censito online:',
             style: TextStyle(fontSize: 13, color: Colors.grey),
           ),
           const SizedBox(height: 12),
@@ -1076,13 +1047,13 @@ class _DialogoInserimentoManualeStep1State extends State<DialogoInserimentoManua
 class DialogoInserimentoManualeStep2 extends StatefulWidget {
   final String barcodeInserito;
   final List<String> supermercatiDisponibili;
-  final String? nomePrecompilato; // <-- AGGIUNGI QUESTA
+  final String? nomePrecompilato;
 
   const DialogoInserimentoManualeStep2({
     super.key,
     required this.barcodeInserito,
     required this.supermercatiDisponibili,
-    this.nomePrecompilato, // <-- AGGIUNGI ANCHE QUESTA
+    this.nomePrecompilato,
   });
 
   @override
@@ -1100,7 +1071,6 @@ class _DialogoInserimentoManualeStep2State extends State<DialogoInserimentoManua
   void initState() {
     super.initState();
     _supermercatoSelezionato = widget.supermercatiDisponibili.first;
-    // Se Open Food Facts ha trovato il nome, lo inserisce nel campo
     _nomeController.text = widget.nomePrecompilato ?? ''; 
   }
 
@@ -1123,7 +1093,14 @@ class _DialogoInserimentoManualeStep2State extends State<DialogoInserimentoManua
     }
 
     try {
-      // Inserisce nel database Supabase
+      // 1. Inserisce o aggiorna la tabella centrale 'prodotti' con l'immagine globale condivisa
+      await Supabase.instance.client.from('prodotti').upsert({
+        'ean': widget.barcodeInserito,
+        'nome': _nomeController.text.trim(),
+        'image_url': _fotoController.text.trim(),
+      });
+
+      // 2. Inserisce il prezzo nella tabella 'prezzi'
       await Supabase.instance.client.from('prezzi').insert({
         'ean_prodotto': widget.barcodeInserito,
         'prezzo_totale': prezzoNum,
@@ -1170,7 +1147,7 @@ class _DialogoInserimentoManualeStep2State extends State<DialogoInserimentoManua
             const SizedBox(height: 10),
             TextField(
               controller: _fotoController,
-              decoration: const InputDecoration(labelText: 'URL Foto Prodotto (opzionale)', border: OutlineInputBorder(), hintText: 'https://...'),
+              decoration: const InputDecoration(labelText: 'URL Foto Prodotto (Globale)', border: OutlineInputBorder(), hintText: 'https://...'),
             ),
             const SizedBox(height: 10),
             DropdownButtonFormField<String>(
